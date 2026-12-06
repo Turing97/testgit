@@ -6,8 +6,32 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    env:
+      UPSTREAM_REVISION: cf03faa7e1e0000b1aa647ed975c4de64679bed4
     steps:
       - uses: actions/checkout@v4
+      - name: Cache pinned upstream archive
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dsm-helper-${{ env.UPSTREAM_REVISION }}.zip
+          key: dsm-helper-upstream-v1-${{ env.UPSTREAM_REVISION }}
+      - name: Prepare pinned upstream source
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/dsm-helper-$UPSTREAM_REVISION.zip"
+          if [[ ! -s "$archive" ]] || ! unzip -tq "$archive" >/dev/null; then
+            curl --fail --location --retry 3 --connect-timeout 30 --max-time 300 \
+              "https://gitee.com/apaipai/dsm_helper/repository/archive/$UPSTREAM_REVISION.zip" -o "$archive"
+          fi
+          mkdir -p "$RUNNER_TEMP/source"
+          unzip -q "$archive" -d "$RUNNER_TEMP/source"
+          mapfile -t roots < <(find "$RUNNER_TEMP/source" -mindepth 1 -maxdepth 1 -type d)
+          test "${#roots[@]}" -eq 1
+          mv "${roots[0]}" app-src
+          tar -xzf overlay.tar.gz -C app-src
+          rm -f app-src/lib/models/setting/vip_record_model.dart app-src/lib/pages/setting/vip.dart app-src/lib/pages/setting/vip_login.dart app-src/lib/pages/setting/vip_record.dart app-src/lib/pages/setting/feedback.dart app-src/lib/pages/setting/about.dart app-src/lib/pages/setting/license.dart app-src/lib/pages/setting/reward.dart app-src/lib/models/setting/group_model.dart app-src/lib/pages/update/update.dart app-src/lib/widgets/update_dialog.dart
+          sed -i 's/applicationId "fit.flutter.dsm_helper"/applicationId "fit.flutter.dsm_helper.local"/' app-src/android/app/build.gradle
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -17,20 +41,12 @@ jobs:
           flutter-version: '3.7.12'
           channel: stable
           cache: true
-      - name: Prepare pinned upstream source
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl --fail --location --retry 3 --connect-timeout 30 --max-time 300 \
-            'https://gitee.com/apaipai/dsm_helper/repository/archive/cf03faa7e1e0000b1aa647ed975c4de64679bed4.zip' -o "$RUNNER_TEMP/upstream.zip"
-          mkdir -p "$RUNNER_TEMP/source"
-          unzip -q "$RUNNER_TEMP/upstream.zip" -d "$RUNNER_TEMP/source"
-          mapfile -t roots < <(find "$RUNNER_TEMP/source" -mindepth 1 -maxdepth 1 -type d)
-          test "${#roots[@]}" -eq 1
-          mv "${roots[0]}" app-src
-          tar -xzf overlay.tar.gz -C app-src
-          rm -f app-src/lib/models/setting/vip_record_model.dart app-src/lib/pages/setting/vip.dart app-src/lib/pages/setting/vip_login.dart app-src/lib/pages/setting/vip_record.dart app-src/lib/pages/setting/feedback.dart app-src/lib/pages/setting/about.dart app-src/lib/pages/setting/license.dart app-src/lib/pages/setting/reward.dart app-src/lib/models/setting/group_model.dart app-src/lib/pages/update/update.dart app-src/lib/widgets/update_dialog.dart
-          sed -i 's/applicationId "fit.flutter.dsm_helper"/applicationId "fit.flutter.dsm_helper.local"/' app-src/android/app/build.gradle
+          pub-cache-key: flutter-pub-:os:-:channel:-:version:-:arch:-:hash:-${{ hashFiles('app-src/**/pubspec.yaml') }}
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-overwrite-existing: true
+          cache-read-only: ${{ github.ref != 'refs/heads/nas-assistant-flutter-build' }}
       - name: Create temporary release signing key
         working-directory: app-src
         shell: bash
@@ -38,10 +54,13 @@ jobs:
           set -euo pipefail
           keytool -genkeypair -keystore "$RUNNER_TEMP/test-release.jks" -alias test-release -storepass test-build-only -keypass test-build-only -keyalg RSA -keysize 2048 -validity 365 -dname 'CN=NAS Assistant Test Build' -noprompt
           printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' "$RUNNER_TEMP/test-release.jks" test-build-only test-release test-build-only > android/key.properties
-      - name: Resolve dependencies and build release APK
+      - name: Resolve Flutter dependencies
+        working-directory: app-src
+        run: flutter pub get
+      - name: Build release APK
         working-directory: app-src
         run: |
-          flutter pub get
+          printf '\norg.gradle.caching=true\n' >> android/gradle.properties
           flutter build apk --release --no-pub --no-tree-shake-icons
       - name: Verify Android manifest
         shell: bash
